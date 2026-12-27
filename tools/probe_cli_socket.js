@@ -1,0 +1,11 @@
+const net=require('net');
+const path=process.env.HOME+'/Library/Application Support/BizOS Workbench/cli/bizos.sock';
+const req=JSON.parse(process.argv[2]||'{"command":"status"}');
+const c=net.connect(path);
+let buf='';
+const out=[];
+c.setEncoding('utf8');
+c.on('connect',()=>c.write(JSON.stringify(req)+'\n'));
+c.on('data',d=>{buf+=d; let i; while((i=buf.indexOf('\n'))>=0){const line=buf.slice(0,i); buf=buf.slice(i+1); console.log(line); if(line.includes('"type":"result"')||line.includes('"type":"error"')){c.end();process.exit(0);} }});
+c.on('error',e=>{console.error('ERR',e.message);process.exit(1);});
+setTimeout(()=>{c.end();process.exit(0);},30000);

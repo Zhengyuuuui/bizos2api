@@ -1,0 +1,19 @@
+{
+  "name": "bizos2api",
+  "version": "1.0.0",
+  "description": "OpenAI/Anthropic 兼容网关，转发到 BizOS 云端 native 模型通道 (bizos.model.v1)",
+  "main": "src/server.js",
+  "bin": {
+    "bizos2api": "src/server.js"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node test/smoke.js",
+    "test:tools": "node test/tools.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "private": true
+}
