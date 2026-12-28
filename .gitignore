@@ -2,3 +2,9 @@ node_modules/
 .env
 *.log
 .DS_Store
+
+# 账号池文件（含明文密码 + JWT，绝不能提交）
+accounts.json
+accounts*.json
+pool*.json
+*.pool.json

@@ -27,15 +27,83 @@ const { loadCredentials } = require('./bizos-credentials');
 const { CloudUpstream } = require('./bizos-upstream-cloud');
 const { requestServer } = require('./bizos-socket');
 const { buildNameMap } = require('./bizos-tool-name');
+const { AccountPool, loadPool } = require('./account-pool');
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
 const API_KEY = process.env.BIZOS2API_KEY || '';
 const UPSTREAM_TIMEOUT_MS = Number(process.env.BIZOS2API_TIMEOUT_MS || 180000);
 const MAX_PROMPT_CHARS = Number(process.env.BIZOS2API_MAX_PROMPT || 200000);
+const POOL_FILE = process.env.BIZOS2API_POOL || '';
 const SYSTEM_HINT =
   '宿主模型信息（仅适用于本轮）：当前选择 {MODEL}，公开模型标识 {MODEL_ID}。' +
   '用户询问模型时据此回答；不要声称宿主没有提供模型身份。';
+
+/**
+ * BizOS 的 maxTokens 是**输出总上限**（含 reasoning token）。
+ *
+ * 实测：客户端要 max_tokens=64 → 上游把 64 全给了 reasoning，
+ * 正文被截成空字符串（finish_reason=stop 但 content 为空）。
+ *
+ * 所以网关的做法是：
+ *   1. 上游侧给一个宽松的天花板（客户端上限 + reasoning 余量）
+ *   2. 客户端侧按调用方要的 max_tokens 截断文本
+ */
+const REASONING_ALLOWANCE = Number(process.env.BIZOS2API_REASONING_ALLOWANCE || 4096);
+const UPSTREAM_MAX_TOKENS = 131072;
+
+/** CJK / 全角字符（≈1 token），其余（≈4 字符 1 token）。 */
+const CJK_RE = /[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/;
+
+function tokenCost(ch) {
+  return CJK_RE.test(ch) ? 1 : 0.25;
+}
+
+/**
+ * 建立一个文本 token 预算。
+ * @param {number|undefined} maxTokens 调用方要的最大 token 数
+ * @returns {{remaining:number, truncated:boolean}|null}
+ */
+function createTextBudget(maxTokens) {
+  if (!Number.isInteger(maxTokens) || maxTokens <= 0) return null;
+  return { remaining: maxTokens, truncated: false };
+}
+
+/**
+ * 从预算里扣文本，扣完就截断。
+ * @returns {string} 可以放行的那部分文本
+ */
+function consumeText(budget, text) {
+  if (!budget) return text;
+  if (budget.remaining <= 0) {
+    budget.truncated = true;
+    return '';
+  }
+  let out = '';
+  for (const ch of text) {
+    const c = tokenCost(ch);
+    if (budget.remaining - c < 0) {
+      budget.truncated = true;
+      return out;
+    }
+    budget.remaining -= c;
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * 按 max_tokens 截断一段完整文本（非流式响应用）。
+ * @param {string} text
+ * @param {number|undefined} maxTokens
+ * @returns {string}
+ */
+function truncateText(text, maxTokens) {
+  const s = typeof text === 'string' ? text : '';
+  if (!Number.isInteger(maxTokens) || maxTokens <= 0) return s;
+  const budget = createTextBudget(maxTokens);
+  return consumeText(budget, s);
+}
 
 // ---------------------------------------------------------------- 统计
 const stats = {
@@ -63,8 +131,11 @@ function bumpModel(model, ok) {
 // ---------------------------------------------------------------- 上游
 let upstream = null;
 let upstreamError = null;
+let pool = null;
 
 async function getUpstream() {
+  // 注意：池模式下不能返回 pool —— AccountPool 没有 complete() 方法，
+  // 返回它会让 fallback 分支报 "up.complete is not a function"，掩盖真实错误。
   if (upstream) return upstream;
   const creds = loadCredentials();
   upstream = new CloudUpstream({
@@ -77,6 +148,18 @@ async function getUpstream() {
   });
   await upstream.ensureLease();
   return upstream;
+}
+
+/** 账号池（多账号并发）。没配置池文件时退回单账号本地凭证。 */
+async function getPool() {
+  if (pool) return pool;
+  if (!POOL_FILE) return null;
+  pool = loadPool(POOL_FILE, {
+    origin: process.env.BIZOS_ORIGIN || 'https://bizos-ai.com',
+    helperPath: process.env.BIZOS_DEVICE_HELPER,
+  });
+  console.log(`[bizos2api] 账号池已加载: ${pool.size} 个账号`);
+  return pool;
 }
 
 // ---------------------------------------------------------------- 备用通道
@@ -122,7 +205,9 @@ async function callViaSocket({ messages, modelId, onEvent }) {
  * 「本账户在所有设备上同时进行的对话已达上限（1 个），正在排队」）。
  * 并发请求会被服务端排队，且排队时 SSE 只发 work-status 不发内容，
  * 客户端表现为长时间无响应。
- * 所以本地串行化：同一时刻只放一个上游请求，其余排队。
+ *
+ * 单账号模式：本地串行化，同一时刻只放一个上游请求。
+ * 账号池模式：闸门交给账号池（每账号串行、账号间并行）。
  */
 const MAX_CONCURRENCY = Number(process.env.BIZOS2API_CONCURRENCY || 1);
 let activeUpstream = 0;
@@ -153,6 +238,26 @@ function releaseUpstreamSlot() {
  */
 async function runUpstream(call, onEvent) {
   const preferSocket = process.env.BIZOS2API_CHANNEL === 'socket';
+  const p = await getPool();
+
+  // 账号池模式：不同账号并行，同账号由池内串行
+  if (p && !preferSocket) {
+    try {
+      const out = await p.run(call, onEvent);
+      if (call.nameMap && Array.isArray(out.toolCalls)) {
+        out.toolCalls = out.toolCalls.map((c) => ({ ...c, name: call.nameMap.toCanonical(c.name) }));
+      }
+      stats.byAccount = stats.byAccount || {};
+      const acc = out.accountEmail || 'unknown';
+      stats.byAccount[acc] = (stats.byAccount[acc] || 0) + 1;
+      return out;
+    } catch (err) {
+      if (process.env.BIZOS2API_CHANNEL === 'cloud') throw err;
+      stats.socketFallbacks = (stats.socketFallbacks || 0) + 1;
+      stats.lastError = { message: 'pool failed, fallback to socket: ' + err.message, at: new Date().toISOString() };
+    }
+  }
+
   await acquireUpstreamSlot();
   try {
     let out;
@@ -246,7 +351,12 @@ function convertMessages(messages) {
   const out = [];
   for (const m of messages || []) {
     if (!m || typeof m !== 'object') continue;
-    const role = typeof m.role === 'string' ? m.role : 'user';
+    // 上游只接受 user / assistant / system 三种角色
+    // （源码 packages/gateway/index.cjs：`["user","assistant","system"].includes(role)`，
+    //   否则 400 INVALID_MODEL_REQUEST "message role is invalid."）。
+    // OpenAI 的 role:"tool" 必须降级成 user。
+    const rawRole = typeof m.role === 'string' ? m.role : 'user';
+    const role = rawRole === 'tool' ? 'user' : rawRole;
     const blocks = [];
     const content = m.content;
     if (typeof content === 'string') {
@@ -429,11 +539,11 @@ function safeParseJson(text) {
 }
 
 /**
- * 把消息里的 tool-call 块名改成「上线名」。
+ * 把消息里的 tool-call 块名改成「发给上游的名字」。
  *
- * 上游对工具名有 wire 约束（/^[A-Za-z_][A-Za-z0-9_-]{0,63}$/ 且不能以 bizos_wire_ 开头），
- * 桌面端会把不合规的名字改写成 bizos_wire_<safe>_<sha256前16位>。
- * 网关必须复刻这一步，否则带 . / : 的工具名会被上游拒。
+ * 上游只校验 /^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$/（源码 packages/gateway/index.cjs::Mt），
+ * 不满足的名字必须改写，否则上游 400 "tool names must be valid and unique."。
+ * 满足的名字原样发送（上游实测原样接受并被模型选中）。
  */
 function applyWireNames(messages, nameMap) {
   for (const m of messages) {
@@ -522,7 +632,8 @@ async function buildUpstreamCall(payload) {
   }
 
   const model = typeof payload.model === 'string' ? payload.model : null;
-  const catalog = await (await getUpstream()).models();
+  const p = await getPool();
+  const catalog = p ? await p.models() : await (await getUpstream()).models();
   const meta = catalog.find((m) => m.id === model);
   if (model && !meta) {
     throw Object.assign(new Error(`未知模型 ${model}`), { code: 'MODEL_NOT_FOUND' });
@@ -542,18 +653,24 @@ async function buildUpstreamCall(payload) {
   const nameMap = buildNameMap(tools);
   applyWireNames(messages, nameMap);
 
+  // 客户端要的 max_tokens（真正的截断在响应侧做）。
+  const clientMaxTokens = Number.isInteger(payload.max_tokens) && payload.max_tokens > 0
+    ? payload.max_tokens
+    : undefined;
+
   return {
     messages,
     system,
     modelId: model,
-    // BizOS 的 maxTokens 是「输出 token 上限」，过小会把回复整体截断为空，
-    // 这里给一个下限保护；调用方的意图（限制长度）仍通过下游截断实现。
-    maxTokens: Number.isInteger(payload.max_tokens) && payload.max_tokens >= 16
-      ? payload.max_tokens
+    // 上游 maxTokens = 输出总上限（含 reasoning），
+    // 所以给一个宽松的天花板，真正的上限在响应侧按 max_tokens 截断。
+    maxTokens: clientMaxTokens
+      ? Math.min(UPSTREAM_MAX_TOKENS, clientMaxTokens + REASONING_ALLOWANCE)
       : undefined,
     reasoningEffort: ['low', 'medium', 'high', 'max'].includes(payload.reasoning_effort) ? payload.reasoning_effort : undefined,
     tools: tools.map((t) => ({ ...t, name: nameMap.toWire(t.name) })),
     nameMap,
+    clientMaxTokens,
     // 复用 sessionId 命中上游 prompt 缓存（实测 cache_read_input_tokens 可达 960）
     sessionId: resolveSessionId(messages, tools, payload.session_id),
   };
@@ -596,6 +713,7 @@ async function handleChatCompletions(req, res) {
     writeSse(res);
     const id = 'chatcmpl-' + crypto.randomUUID();
     const base = { id, object: 'chat.completion.chunk', created, model: model || 'unknown' };
+    const budget = createTextBudget(call.clientMaxTokens);
     const send = (delta, finish = null) => {
       res.write('data: ' + JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: finish }] }) + '\n\n');
     };
@@ -603,7 +721,8 @@ async function handleChatCompletions(req, res) {
     try {
       const out = await runUpstream(call, (evt) => {
         if (evt.type === 'text-delta' && typeof evt.text === 'string') {
-          send({ content: evt.text });
+          const piece = budget ? consumeText(budget, evt.text) : evt.text;
+          if (piece) send({ content: piece });
         }
       });
       // OpenAI 流式工具调用：delta.tool_calls
@@ -650,8 +769,9 @@ async function handleChatCompletions(req, res) {
     }
     if (out.credits) stats.totalCredits += out.credits.chargedCredits || 0;
     const calls = out.toolCalls || [];
+    const text = truncateText(out.text, call.clientMaxTokens);
     const finishReason = calls.length ? 'tool_calls' : out.finish === 'stop' ? 'stop' : out.finish || 'stop';
-    const assistantMessage = { role: 'assistant', content: out.text };
+    const assistantMessage = { role: 'assistant', content: text };
     if (calls.length) {
       assistantMessage.tool_calls = calls.map((c) => ({
         id: c.id,
@@ -740,13 +860,17 @@ async function handleAnthropicMessages(req, res) {
       },
     });
     evt('content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+    const budget = createTextBudget(call.clientMaxTokens);
     try {
       const out = await runUpstream(call, (e) => {
         if (e.type === 'text-delta' && typeof e.text === 'string') {
-          evt('content_block_delta', {
-            type: 'content_block_delta', index: 0,
-            delta: { type: 'text_delta', text: e.text },
-          });
+          const piece = budget ? consumeText(budget, e.text) : e.text;
+          if (piece) {
+            evt('content_block_delta', {
+              type: 'content_block_delta', index: 0,
+              delta: { type: 'text_delta', text: piece },
+            });
+          }
         }
       });
       evt('content_block_stop', { type: 'content_block_stop', index: 0 });
@@ -797,7 +921,7 @@ async function handleAnthropicMessages(req, res) {
     const out = await runUpstream(call, () => {});
     const usage = out.usage || {};
     const calls = out.toolCalls || [];
-    const content = [{ type: 'text', text: out.text }];
+    const content = [{ type: 'text', text: truncateText(out.text, call.clientMaxTokens) }];
     for (const c of calls) {
       content.push({ type: 'tool_use', id: c.id, name: c.name, input: c.arguments ?? {} });
     }
@@ -831,8 +955,8 @@ async function handleAnthropicMessages(req, res) {
 
 async function handleModels(req, res) {
   try {
-    const up = await getUpstream();
-    const list = await up.models();
+    const p = await getPool();
+    const list = p ? await p.models() : await (await getUpstream()).models();
     // 仅暴露当前套餐真正可用的模型（available=false 表示需 Pro/更高套餐）
     const available = list.filter((m) => m.available !== false);
     sendJson(res, 200, {
@@ -861,16 +985,23 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/healthz') {
     sendJson(res, 200, {
       ok: true,
-      upstream: 'bizos-cloud-native',
+      upstream: pool ? 'bizos-cloud-native-pool' : 'bizos-cloud-native',
       protocol: 'bizos.model.v1',
-      version: '1.0.0',
-      leaseReady: Boolean(upstream?.lease),
+      version: '1.1.0',
+      leaseReady: pool ? pool.size > 0 : Boolean(upstream?.lease),
+      poolSize: pool ? pool.size : 0,
     });
     return;
   }
 
   if (pathname === '/admin/stats') {
-    sendJson(res, 200, stats);
+    sendJson(res, 200, { ...stats, pool: pool ? pool.stats() : null });
+    return;
+  }
+
+  if (pathname === '/admin/accounts') {
+    const p = await getPool();
+    sendJson(res, 200, { size: p ? p.size : 0, accounts: p ? p.list() : [] });
     return;
   }
 
@@ -901,9 +1032,15 @@ server.listen(PORT, HOST, async () => {
   console.log(`[bizos2api] auth: ${API_KEY ? 'API key required' : 'OPEN (no key)'}`);
   console.log('[bizos2api] upstream: BizOS cloud native channel (bizos.model.v1)');
   try {
-    const up = await getUpstream();
-    const models = await up.models();
-    console.log(`[bizos2api] lease ok, ${models.length} models`);
+    const p = await getPool();
+    if (p) {
+      const models = await p.models();
+      console.log(`[bizos2api] 账号池就绪, ${p.size} 个账号, ${models.length} models`);
+    } else {
+      const up = await getUpstream();
+      const models = await up.models();
+      console.log(`[bizos2api] lease ok, ${models.length} models`);
+    }
   } catch (err) {
     upstreamError = err;
     console.error('[bizos2api] 上游预热失败:', err.code || '', err.message);

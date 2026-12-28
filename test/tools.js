@@ -159,6 +159,39 @@ async function main() {
     }
   }
 
+  // ---- 5. 带特殊字符的工具名（点号）应原样透传 ----
+  // 上游实测不强制 wire 字符集，`get.weather` 原样返回并被模型选中。
+  try {
+    const dotted = [
+      {
+        type: 'function',
+        function: {
+          name: 'get.weather',
+          description: 'Get the current weather for a city',
+          parameters: {
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            required: ['city'],
+          },
+        },
+      },
+    ];
+    const r = await post('/v1/chat/completions', {
+      model: MODEL,
+      messages: [{ role: 'user', content: prompt }],
+      tools: dotted,
+    });
+    const calls = r.json?.choices?.[0]?.message?.tool_calls || [];
+    const name = calls[0]?.function?.name;
+    check(
+      '点号工具名原样透传',
+      r.status === 200 && calls.length >= 1 && name === 'get.weather',
+      calls.length ? `${calls[0].id} ${name}` : r.text.slice(0, 120)
+    );
+  } catch (e) {
+    check('点号工具名原样透传', false, e.message);
+  }
+
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} 通过`);
   if (failed.length) process.exit(1);

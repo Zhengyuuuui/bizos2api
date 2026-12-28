@@ -4,6 +4,14 @@ OpenAI / Anthropic 兼容网关，转发到 **BizOS 云端 native 模型通道**
 
 上游：`POST https://bizos-ai.com/api/desktop/v1/model/stream`（协议 `bizos.model.v1`，SSE）
 
+> **上游状态（2026-12-28）**：BizOS 桌面端已下载 **0.5.10** 更新（我方逆向对象是 0.5.03），
+> 协议面无破坏性变更（`packages/gateway/tool-name.cjs` 逐字节相同）。
+> 但同窗口内服务端作废了批量注册账号的会话 —— 池里的账号一律
+> `401 Authentication required`（带 device proof 也一样），且
+> `POST /api/account/register/send-code` 返回 500、`/v1/*` 返回 503。
+> 详见 `~/Documents/2api garage/sessions/2026-12-27-bizos/RECON.md` §5.8 / §5.9。
+> **代码侧不受影响**，服务端恢复后直接重跑注册脚本即可。
+
 ---
 
 ## 快速开始
@@ -118,7 +126,8 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | POST | `/v1/chat/completions` | OpenAI 兼容（含 stream） |
 | POST | `/v1/messages` | Anthropic 兼容（含 stream） |
 | GET | `/healthz` | 健康检查 + lease 状态 |
-| GET | `/admin/stats` | 请求统计、token、credits |
+| GET | `/admin/stats` | 请求统计、token、credits、按账号分布 |
+| GET | `/admin/accounts` | 账号池状态（每个账号的 deviceId / 请求数 / 错误） |
 
 ## 环境变量
 
@@ -131,8 +140,47 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 | `BIZOS_APP_RESOURCES` | 自动探测 | `BizOS.app/Contents/Resources` 路径 |
 | `BIZOS_DEVICE_HELPER` | 自动探测 | 设备签名 helper 路径 |
 | `BIZOS2API_TIMEOUT_MS` | `180000` | 上游超时 |
-| `BIZOS2API_CONCURRENCY` | `1` | 上游并发闸门（Trial 账户硬上限 = 1） |
+| `BIZOS2API_CONCURRENCY` | `1` | 单账号模式的上游并发闸门（Trial 账户硬上限 = 1） |
+| `BIZOS2API_POOL` | 空 | **账号池文件**（多账号并发，设了就启用池模式） |
+| `BIZOS2API_REASONING_ALLOWANCE` | `4096` | 上游 maxTokens 里给 reasoning 留的余量（客户端 max_tokens 会加上它） |
+| `BIZOS_ORIGIN` | `https://bizos-ai.com` | 上游站点（池模式用） |
 | `BIZOS2API_CHANNEL` | 自动 | `cloud`（仅云端）/ `socket`（仅本地）/ 不设=云端优先+socket 兜底 |
+
+## 多账号池（并发）
+
+BizOS **Trial 账户同时对话上限 = 1**，单账号无法并发。
+账号池让不同账号并行、同账号串行，突破这个限制。
+
+```bash
+# 1. 注册 + 设备登记，产出账号池文件
+YUNEX_PASSKEY='…' node tools/register/register-pool.js --count 20 --out accounts.json
+
+# 2. 起网关时指定池
+BIZOS2API_POOL=accounts.json BIZOS2API_KEY=sk-x ./run.sh
+
+# 3. 看池状态
+curl http://127.0.0.1:8787/admin/accounts -H 'authorization: Bearer sk-x'
+```
+
+实测（20 账号池，8/16 并发）：
+
+| 并发 | 单账号模式 | 账号池模式 |
+|---|---|---|
+| 8 | 68.9s | **6.7s** |
+| 16 | （排队） | **6.9s** |
+
+账号池文件里每项：
+
+```json
+{
+  "email": "user@…", "password": "…",
+  "accountId": "<uuid>", "workspaceId": "<uuid>",
+  "deviceId": "bzd_<32hex>", "keySlot": "primary", "key_version": 1,
+  "public_key_sha256": "<64hex>", "token": "<account JWT>"
+}
+```
+
+⚠️ 池文件含明文密码和 JWT，**不要提交到 git**（已在 `.gitignore` 里）。
 
 ## 当前账号可用模型（Trial）
 
@@ -151,7 +199,9 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 bizos2api (src/server.js)
   │  转换 messages → BizOS content 块数组
   ▼
-bizos-credentials.js   解密本地 safeStorage，取账号 JWT + 设备登记
+account-pool.js           （池模式）round-robin 选账号，每账号串行
+  │  或
+bizos-credentials.js      （单账号模式）解密本地 safeStorage
   │
   ▼
 bizos-cloud.js         GET /devices → POST /devices/challenge → 签名 → POST /device-gateway-lease
@@ -166,6 +216,40 @@ bizos-upstream-cloud.js POST /api/desktop/v1/model/stream  (bizos.model.v1, SSE)
 bizos2api              SSE → OpenAI chunk / Anthropic event
 ```
 
+## 注册（批量开号）
+
+```bash
+YUNEX_PASSKEY='<admin passkey>' \
+YUNEX_DOMAIN='yunex.ccwu.cc' \
+node tools/register/register-pool.js --count 20 --out accounts.json
+```
+
+注册三步（逆向自 `packages/gateway/index.cjs`）：
+
+| 步骤 | 端点 | 说明 |
+|---|---|---|
+| 1 | `POST /api/account/register/send-code` | 发邮箱验证码，body `{email, product, lang}` |
+| 2 | `POST /api/account/register/verify-code` | 校验验证码（一次性，10 分钟有效） |
+| 3 | `POST /api/account/register/cowork` | 建号 |
+
+建号必填字段（服务端 422 实测）：`email` `password` `full_name` `workspace_name` `phone`。
+密码规则：`8-128` 位，且必须同时含大写、小写、数字、特殊符号。
+手机号**不校验真实性**（服务端只做格式检查，不发短信），随便填合法格式即可。
+
+建号后必须做**设备登记**才能用模型通道（新账号默认无登记设备）：
+
+```
+helper ensure                                    → Secure Enclave 密钥（按 account 分域）
+POST /api/desktop/v1/devices/enrollment-authorization  {workspace_id, public_key, password}
+POST /api/desktop/v1/devices/challenge           {purpose:"register", public_key, enrollment_token}
+helper sign                                      → 签 challenge 载荷
+POST /api/desktop/v1/devices/register            {challenge_id, signature, label}
+                                                → {device_id:"bzd_…", key_version, state:"active"}
+```
+
+同一台机器可以为每个账号各建一把 Secure Enclave 硬件密钥（密钥按
+`origin + account_id + key_slot` 分域），所以批量开号不需要多台机器。
+
 ## 文件
 
 ```
@@ -174,11 +258,21 @@ src/
   bizos-upstream-cloud.js 云端 native 通道客户端（SSE 解析）
   bizos-cloud.js          device lease 流程（devices/challenge/device-gateway-lease）
   bizos-device.js         device proof 签名（调 Keychain helper）
+  bizos-device-enroll.js  设备登记（enrollment → challenge → register）
   bizos-credentials.js    本地凭证读取（safeStorage 解密 + JWT 恢复）
-  bizos-tool-name.js      工具名规范化（上游会改写名字，需还原）
+  bizos-tool-name.js      工具名处理（合法名原样发 / 非法名兜底 + 映射还原）
+  account-pool.js         多账号池（round-robin + per-account 串行链）
+  bizos-register.js       注册客户端（send-code / verify-code / cowork / login）
+  temp-mail.js            临时邮箱客户端（Cloudflare Worker）
   bizos-socket.js         本地 CLI socket 客户端（备用通道）
 test/smoke.js            冒烟测试（6/6）
-test/tools.js            工具调用端到端测试（6/6）
+test/tools.js            工具调用端到端测试（7/7）
+test/tool-name.js        工具名单测（37/37，不需要网络）
+test/images.js           图片输入端到端（4/4）
+test/concurrency.js      并发压测（对比单账号 / 账号池）
+tools/register/register-pool.js    注册 + 设备登记 → 账号池文件
+tools/register/register-account.js 单账号注册（不建池）
+tools/register/gen.js             随机密码 / 手机号 / 姓名生成
 tools/dec_safe_storage.js safeStorage 密文解密（一次性调试脚本）
 tools/probe_cli_socket.js 本地 CLI socket 探针
 run.sh                   启动脚本
@@ -193,8 +287,21 @@ run.sh                   启动脚本
 
 ## 已知限制
 
-- `max_tokens` 是上游「输出上限」，传太小（如 <16）会让回复被整体截断为空。
-  网关对 <16 的值忽略该参数，由调用方自行截断。
+- **`max_tokens` 语义**：BizOS 的 `maxTokens` 是**输出总上限，含 reasoning token**。
+  客户端要 `max_tokens=64` → 上游把 64 全给了 reasoning，正文被截成空字符串
+  （HTTP 200，`finish_reason=stop`，`content` 为空）。
+  网关的处理：上游侧给 `clientMaxTokens + BIZOS2API_REASONING_ALLOWANCE`（默认 4096）
+  的宽松天花板，**客户端侧再按调用方的 max_tokens 截断文本**
+  （CJK 记 1 token，其余 0.25 token/字符）。
+- **工具名**：上游只校验 `Mt = /^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$/`。
+  满足 → 原样通过；含空格 / `$` / `/` / `+` / `@` / 数字或 `-` 开头 → 上游 400
+  `tool names must be valid and unique.`。网关对不合法的名字做 `safeName()` 兜底
+  （结果仍满足 `Mt`），并在本地靠映射表还原成客户端声明的原名。
+  上游还会**注入自己的内置工具**（`bizos_find_tools` 等）→ 原样透传，不还原。
+- **`role:"tool"`**：上游只接受 `user` / `assistant` / `system` 三种角色，
+  OpenAI 的 `role:"tool"` 会被降级成 `role:"user"`（否则上游 400 `message role is invalid.`）。
+- **上游会改写 `bizos_wire_*` 前缀的工具名** → 网关不用这个前缀，避开改写。
 - 上游是 Agent 编排通道，`reasoning` 字段会返回宿主思考摘要，回复文本是最终答案。
-- 每次调用消耗 BizOS credits（Trial 账户当前 2831 credits，每次普通问答扣 1）。
+- 每次调用消耗 BizOS credits（Trial 账户当前约 2857 credits，每次普通问答扣 1）。
 - 需要 macOS Keychain 中的设备密钥（硬件保护，不可导出），无法在无 BizOS.app 的机器上跑。
+- **单账号并发上限 1**：Trial 账户硬上限。要并发必须用多账号池（见上）。
