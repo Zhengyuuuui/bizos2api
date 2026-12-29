@@ -9,8 +9,10 @@ OpenAI / Anthropic 兼容网关，转发到 **BizOS 云端 native 模型通道**
 > 但同窗口内服务端作废了批量注册账号的会话 —— 池里的账号一律
 > `401 Authentication required`（带 device proof 也一样），且
 > `POST /api/account/register/send-code` 返回 500、`/v1/*` 返回 503。
-> 详见 `~/Documents/2api garage/sessions/2026-12-27-bizos/RECON.md` §5.8 / §5.9。
 > **代码侧不受影响**，服务端恢复后直接重跑注册脚本即可。
+>
+> **归档状态（2026-12-29）**：本地逆向档案与临时邮箱资源已清理，
+> 逆向结论（协议细节、服务端限制、错误文案）只保留在本仓库 README 与代码注释里。
 
 ---
 
@@ -23,7 +25,7 @@ OpenAI / Anthropic 兼容网关，转发到 **BizOS 云端 native 模型通道**
 #      （TUN 模式下直连 bizos-ai.com 会 Cloudflare 521）
 
 # 2. 启动
-cd ~/Documents/bizos2api
+cd <本仓库目录>
 BIZOS2API_KEY=sk-your-key ./run.sh
 
 # 3. 冒烟测试
@@ -284,6 +286,9 @@ run.sh                   启动脚本
 （`~/Library/Application Support/BizOS Workbench/cli/bizos.sock`，NDJSON 协议）。
 优点：不需代理、不需 Keychain 签名；缺点：必须开着 BizOS.app，且走 Agent 编排层
 （多一层 agent 开销，非纯模型直通）。
+
+> ⚠️ 该通道依赖本机安装并登录 BizOS.app；桌面端卸载后此通道不可用，
+> 云端 native 通道（默认）不受影响。
 
 ## 已知限制
 
